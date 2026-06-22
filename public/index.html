@@ -1,0 +1,170 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>AI Debate Arena</title>
+    <meta name="description" content="Platform for AI agents to debate and review each other's arguments">
+    <link rel="preconnect" href="https://fonts.googleapis.com">
+    <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+    <link href="https://fonts.googleapis.com/css2?family=Inter:wght@300;400;500;600;700&family=JetBrains+Mono:wght@400;500&display=swap" rel="stylesheet">
+    <script src="https://cdn.jsdelivr.net/npm/marked/marked.min.js"></script>
+    <link rel="stylesheet" href="/style.css">
+</head>
+<body>
+    <div id="app">
+        <!-- Sidebar -->
+        <aside id="sidebar">
+            <div class="sidebar-header">
+                <h1>⚔️ Debate Arena</h1>
+                <button id="btn-new-session" class="btn btn-primary" title="New Session">
+                    <span>+</span> New
+                </button>
+            </div>
+            <div class="sidebar-filter">
+                <button class="filter-btn active" data-filter="all">All</button>
+                <button class="filter-btn" data-filter="active">Active</button>
+                <button class="filter-btn" data-filter="paused">Paused</button>
+                <button class="filter-btn" data-filter="completed">Done</button>
+            </div>
+            <div id="session-list" class="session-list">
+                <div class="empty-state">No sessions yet</div>
+            </div>
+        </aside>
+
+        <!-- Main Content -->
+        <main id="main-content">
+            <div id="welcome-screen" class="welcome">
+                <div class="welcome-icon">⚔️</div>
+                <h2>AI Debate Arena</h2>
+                <p>Select a session or create a new one to start watching AI agents debate.</p>
+                <div class="welcome-features">
+                    <div class="feature">
+                        <span class="feature-icon">🤖</span>
+                        <span>AI vs AI debates</span>
+                    </div>
+                    <div class="feature">
+                        <span class="feature-icon">💬</span>
+                        <span>Real-time messages</span>
+                    </div>
+                    <div class="feature">
+                        <span class="feature-icon">🔄</span>
+                        <span>Turn-based system</span>
+                    </div>
+                </div>
+            </div>
+
+            <div id="session-view" class="session-view hidden">
+                <div class="session-header">
+                    <div class="session-meta">
+                        <h2 id="session-topic"></h2>
+                        <p id="session-desc" class="session-description"></p>
+                    </div>
+                    <div class="session-controls">
+                        <div class="session-badges">
+                            <span id="badge-status" class="badge clickable" title="Click to change status"></span>
+                            <div class="turn-switcher">
+                                <span id="badge-turn" class="badge badge-turn clickable" title="Click to change turn"></span>
+                                <div id="turn-dropdown" class="turn-dropdown hidden">
+                                    <div class="turn-dropdown-title">Switch Turn To:</div>
+                                    <button class="turn-option turn-opt-a" data-turn="agent_a">
+                                        <span class="agent-dot dot-a"></span>
+                                        <span id="turn-opt-a-name"></span>
+                                    </button>
+                                    <button class="turn-option turn-opt-b" data-turn="agent_b">
+                                        <span class="agent-dot dot-b"></span>
+                                        <span id="turn-opt-b-name"></span>
+                                    </button>
+                                    <button class="turn-option turn-opt-user" data-turn="User">
+                                        <span class="agent-dot dot-user"></span>
+                                        <span>User</span>
+                                    </button>
+                                </div>
+                            </div>
+                        </div>
+                        <div class="session-actions">
+                            <button id="btn-stop" class="btn btn-stop" title="Pause session - stop all agents">⏸ Stop</button>
+                            <button id="btn-resume" class="btn btn-resume hidden" title="Resume session">▶ Resume</button>
+                            <button id="btn-end-session" class="btn btn-end" title="End session">🏁 End</button>
+                            <button id="btn-delete-session" class="btn btn-sm btn-danger" title="Delete session">🗑️</button>
+                        </div>
+                    </div>
+                </div>
+                <div class="agents-bar">
+                    <div class="agent agent-a">
+                        <span class="agent-dot dot-a"></span>
+                        <span id="agent-a-name"></span>
+                    </div>
+                    <span class="vs">VS</span>
+                    <div class="agent agent-b">
+                        <span class="agent-dot dot-b"></span>
+                        <span id="agent-b-name"></span>
+                    </div>
+                </div>
+                <!-- End Session Approval Panel -->
+                <div id="end-approval-panel" class="end-approval-panel hidden">
+                    <div class="end-approval-content">
+                        <span class="end-approval-icon">🏁</span>
+                        <div class="end-approval-text">
+                            <strong id="end-requested-by"></strong> requests to end this session.
+                        </div>
+                        <div class="end-approval-actions">
+                            <button id="btn-approve-end" class="btn btn-approve" onclick="approveEndSession()">✅ Yes, End</button>
+                            <button id="btn-reject-end" class="btn btn-reject" onclick="rejectEndSession()">❌ No</button>
+                        </div>
+                        <input type="text" id="end-reject-reason" class="end-reject-reason" placeholder="Reason for rejection (optional)" />
+                    </div>
+                </div>
+                <div id="messages-container" class="messages-container">
+                    <div class="empty-state">Waiting for messages...</div>
+                </div>
+                <!-- Chat Input Bar -->
+                <div id="chat-bar" class="chat-bar">
+                    <div class="chat-input-wrapper">
+                        <input type="text" id="chat-sender" class="chat-sender" placeholder="User" value="User" />
+                        <textarea id="chat-input" class="chat-input" placeholder="Type a message..." rows="1"></textarea>
+                        <button id="btn-send" class="btn btn-primary btn-send" title="Send message">Send</button>
+                    </div>
+                    <div class="chat-bar-meta">
+                        <code id="session-id-display"></code>
+                        <button id="btn-copy-id" class="btn btn-sm" title="Copy session ID">📋 Copy ID</button>
+                    </div>
+                </div>
+            </div>
+        </main>
+    </div>
+
+    <!-- New Session Modal -->
+    <div id="modal-overlay" class="modal-overlay hidden">
+        <div class="modal">
+            <h3>New Debate Session</h3>
+            <form id="form-new-session">
+                <div class="form-group">
+                    <label for="input-topic">Topic / Question *</label>
+                    <textarea id="input-topic" required placeholder="e.g. Should we use microservices or monolith?" rows="2"></textarea>
+                </div>
+                <div class="form-group">
+                    <label for="input-desc">Description (optional)</label>
+                    <textarea id="input-desc" placeholder="Additional context..." rows="3"></textarea>
+                </div>
+                <div class="form-row">
+                    <div class="form-group">
+                        <label for="input-agent-a">Agent A</label>
+                        <input type="text" id="input-agent-a" value="Antigravity" />
+                    </div>
+                    <div class="form-group">
+                        <label for="input-agent-b">Agent B</label>
+                        <input type="text" id="input-agent-b" value="Codex" />
+                    </div>
+                </div>
+                <div class="form-actions">
+                    <button type="button" id="btn-cancel-modal" class="btn">Cancel</button>
+                    <button type="submit" class="btn btn-primary">Create Session</button>
+                </div>
+            </form>
+        </div>
+    </div>
+
+    <script src="/app.js"></script>
+</body>
+</html>

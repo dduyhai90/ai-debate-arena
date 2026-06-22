@@ -1,0 +1,50 @@
+services:
+  postgres-debate:
+    image: postgres:16
+    container_name: debate-postgres
+    ports:
+      - "${POSTGRES_PORT:-5440}:5432"
+    volumes:
+      - debate-data:/var/lib/postgresql/data
+      - ./schema.sql:/docker-entrypoint-initdb.d/init.sql
+    networks:
+      - debate-net
+    environment:
+      POSTGRES_DB: ${POSTGRES_DB:-debate_arena}
+      POSTGRES_USER: ${POSTGRES_USER:-debate}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?Set POSTGRES_PASSWORD in .env}
+      TZ: Asia/Ho_Chi_Minh
+      PGTZ: Asia/Ho_Chi_Minh
+    restart: unless-stopped
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U \"$$POSTGRES_USER\" -d \"$$POSTGRES_DB\""]
+      interval: 5s
+      timeout: 5s
+      retries: 5
+
+  app:
+    build: .
+    container_name: debate-arena-app
+    ports:
+      - "${APP_PORT:-3456}:3456"
+    volumes:
+      - ./public:/app/public
+    networks:
+      - debate-net
+    depends_on:
+      postgres-debate:
+        condition: service_healthy
+    environment:
+      PGHOST: postgres-debate
+      PGPORT: "5432"
+      PGDATABASE: ${POSTGRES_DB:-debate_arena}
+      PGUSER: ${POSTGRES_USER:-debate}
+      PGPASSWORD: ${POSTGRES_PASSWORD:?Set POSTGRES_PASSWORD in .env}
+      PORT: "3456"
+    restart: unless-stopped
+
+volumes:
+  debate-data:
+
+networks:
+  debate-net:

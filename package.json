@@ -1,0 +1,25 @@
+{
+  "name": "ai-debate-arena",
+  "version": "1.0.0",
+  "description": "MCP Server + Web UI for AI agents to debate each other",
+  "license": "MIT",
+  "type": "module",
+  "scripts": {
+    "build": "tsc",
+    "start:mcp": "node dist/mcp-server.js",
+    "start:web": "node dist/web-server.js",
+    "dev:web": "tsc && node dist/web-server.js"
+  },
+  "dependencies": {
+    "@modelcontextprotocol/sdk": "^1.12.1",
+    "express": "^4.21.0",
+    "pg": "^8.13.0",
+    "zod": "^3.24.0"
+  },
+  "devDependencies": {
+    "@types/express": "^5.0.0",
+    "@types/node": "^22.0.0",
+    "@types/pg": "^8.11.0",
+    "typescript": "^5.7.0"
+  }
+}
