@@ -223,25 +223,12 @@ server.tool(
       );
 
       if (queuedResult.rows.length > 0) {
-        // Dequeue all queued messages
+        // Dequeue all queued messages (make them visible)
         await query(
           `UPDATE messages SET is_queued = false WHERE session_id = $1 AND is_queued = true`,
           [session_id]
         );
-        // Pause session so user gets control
-        await query(
-          `UPDATE sessions SET status = 'paused', current_turn = NULL, updated_at = NOW() WHERE id = $1`,
-          [session_id]
-        );
-        const queuedNames = queuedResult.rows.map(m => m.agent_name).join(", ");
-        return {
-          content: [
-            {
-              type: "text" as const,
-              text: `✅ Message sent & turn ended.\n\n⏸️ Session paused: ${queuedResult.rows.length} queued message(s) from ${queuedNames} have been delivered. Please wait for user instructions.`,
-            },
-          ],
-        };
+        // Do NOT auto-pause: only user can pause. Just switch turn normally.
       }
 
       await query(
@@ -249,14 +236,21 @@ server.tool(
         [other_agent, session_id]
       );
 
+      let responseText = `✅ Message sent & turn ended. Now it's ${other_agent}'s turn.`;
+      if (queuedResult.rows.length > 0) {
+        const queuedNames = queuedResult.rows.map(m => m.agent_name).join(", ");
+        responseText += `\n\n📨 Note: ${queuedResult.rows.length} queued message(s) from ${queuedNames} have been delivered. Please read them.`;
+      }
       return {
         content: [
           {
             type: "text" as const,
-            text: `✅ Message sent & turn ended. Now it's ${other_agent}'s turn.`,
+            text: responseText,
           },
         ],
       };
+
+
     }
 
     return {
@@ -422,7 +416,8 @@ server.tool(
       const result = await query<{
         current_turn: string;
         status: string;
-      }>(`SELECT current_turn, status FROM sessions WHERE id = $1`, [
+        end_requested_by: string | null;
+      }>(`SELECT current_turn, status, end_requested_by FROM sessions WHERE id = $1`, [
         session_id,
       ]);
 
@@ -450,6 +445,14 @@ server.tool(
       }
 
       if (session.status === "paused") {
+        // If end_requested_by is set, keep polling — wait for user to approve/reject
+        if (session.end_requested_by) {
+          // Don't return, continue polling until user approves (completed) or rejects (active)
+          await new Promise((resolve) => setTimeout(resolve, interval));
+          continue;
+        }
+
+        // Normal pause (by user) — return immediately so agent knows
         let pauseText = `⏸️ Session is paused.`;
         if (session.current_turn === "User") {
           pauseText += ` 👤 The human user has control. Please wait for them to resume.`;

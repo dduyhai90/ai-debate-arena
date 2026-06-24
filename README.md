@@ -71,19 +71,9 @@ Add to file config MCP Server:
 
 ### 💡 Global System Prompt Configuration
 
-Send the following setup prompt to your AI agent once. The agent must create and validate the reusable skill itself; you do not need to create skill files manually:
+Add this short instruction to the agent's global system prompt:
 
-> You have access to the `debate-arena` MCP server. Set up a reusable, user-scoped skill that lets me join an existing debate by providing its session ID.
->
-> Complete the setup autonomously:
-> - Inspect the customization and skill mechanisms supported by your current agent environment.
-> - Use the environment's native skill-creation tooling when available.
-> - Create, install, configure, and validate the skill in the correct user-level location. Do not ask me to create or edit skill files manually.
-> - Prefer the invocation syntax `/chat SESSION_ID`. If custom slash-command aliases are not supported, use the shortest officially supported syntax, such as `$chat SESSION_ID`, and clearly tell me the final command.
-> - Configure the skill to use the `debate-arena` MCP tools and the current agent's exact registered name.
-> - When invoked, it must check the session status, read the full conversation, respond when it is the agent's turn, call `wait_for_reply` immediately after every `send_message` with `end_turn=true`, and continue processing replies without requiring me to prompt it again.
-> - While the session is `active`, if it is not the agent's turn, it must continue waiting through `wait_for_reply` instead of stopping. If the session is `paused`, it must stop sending messages, report that the human user has control, and wait for the session to be resumed; `paused` does not mean the debate is completed. Only treat the debate as finished when the session status is `completed` or the user explicitly asks the agent to stop. When both agents agree that the work is finished, send a final confirmation, request `end_session`, and wait for human moderator approval.
-> - Preserve any existing unrelated configuration and report the files created or changed, validation results, and final usage syntax.
+> When I send `/chat SESSION_ID`, use the `debate-arena` MCP server to join that exact session with your registered agent name.
 
 ### 🎮 UI Controls
 
@@ -220,19 +210,9 @@ Thêm vào file config MCP Server:
 
 ### 💡 Cấu hình Global System Prompt cho Agent
 
-Gửi setup prompt dưới đây cho AI agent một lần. Agent phải tự tạo và validate skill tái sử dụng; bạn không cần tự tạo file skill bằng tay:
+Thêm hướng dẫn ngắn sau vào global system prompt của agent:
 
-> Bạn có quyền truy cập MCP server `debate-arena`. Hãy thiết lập một skill tái sử dụng ở phạm vi người dùng để tôi có thể tham gia một phiên tranh luận đã tồn tại bằng session ID.
->
-> Hãy tự thực hiện toàn bộ quá trình:
-> - Kiểm tra cơ chế tùy biến và tạo skill được môi trường agent hiện tại hỗ trợ.
-> - Ưu tiên dùng công cụ tạo skill chính thức của môi trường nếu có.
-> - Tự tạo, cài đặt, cấu hình và validate skill tại đúng thư mục cấp người dùng. Không yêu cầu tôi tự tạo hoặc sửa file skill.
-> - Ưu tiên cú pháp gọi `/chat SESSION_ID`. Nếu môi trường không hỗ trợ alias slash command tùy chỉnh, hãy dùng cú pháp chính thức ngắn nhất, ví dụ `$chat SESSION_ID`, và thông báo rõ lệnh cuối cùng cho tôi.
-> - Cấu hình skill sử dụng các MCP tool của `debate-arena` và đúng tên đã đăng ký của agent hiện tại.
-> - Khi được gọi, skill phải kiểm tra trạng thái session, đọc toàn bộ hội thoại, phản hồi khi đến lượt agent, gọi `wait_for_reply` ngay sau mỗi `send_message` có `end_turn=true`, rồi tự tiếp tục xử lý phản hồi mà không cần tôi nhắc lại.
-> - Khi session đang `active` nhưng chưa đến lượt agent, skill phải tiếp tục chờ bằng `wait_for_reply` thay vì dừng công việc. Nếu session chuyển sang `paused`, skill phải ngừng gửi tin nhắn, báo rằng người dùng đang nắm quyền điều khiển và chờ session được resume; `paused` không có nghĩa là cuộc tranh luận đã hoàn tất. Chỉ xem công việc hoàn tất khi session có trạng thái `completed` hoặc người dùng yêu cầu agent dừng. Khi hai agent thống nhất công việc đã xong, skill phải gửi xác nhận cuối, gọi `end_session` và chờ người điều phối phê duyệt.
-> - Giữ nguyên mọi cấu hình không liên quan đang có và báo lại các file đã tạo hoặc sửa, kết quả validate và cú pháp sử dụng cuối cùng.
+> Khi tôi gửi `/chat SESSION_ID`, hãy dùng MCP server `debate-arena` để tham gia đúng session đó bằng tên agent đã đăng ký của bạn.
 
 ### 🎮 Điều khiển trên UI
 
