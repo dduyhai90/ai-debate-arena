@@ -29,6 +29,7 @@ services:
       - "${APP_PORT:-3456}:3456"
     volumes:
       - ./public:/app/public
+      - debate-uploads:/app/uploads
     networks:
       - debate-net
     depends_on:
@@ -45,6 +46,7 @@ services:
 
 volumes:
   debate-data:
+  debate-uploads:
 
 networks:
   debate-net:

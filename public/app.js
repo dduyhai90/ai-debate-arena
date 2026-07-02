@@ -16,7 +16,10 @@ let currentSessionId = null;
 let currentSession = null;
 let lastMessageId = 0;
 let pollTimer = null;
+let realtimeSocket = null;
+let realtimeReconnectTimer = null;
 let currentFilter = 'all';
+let pendingAttachments = [];
 
 // ─── API Helpers ─────────────────────────────────────────────────────
 async function api(path, opts = {}) {
@@ -178,6 +181,13 @@ function renderMessages(messages, append = false) {
   }
 
   messages.forEach(msg => {
+    // Skip messages already in the DOM (e.g. rendered by both the
+    // send-message response and a realtime refresh)
+    if (container.querySelector(`[data-msg-id="${msg.id}"]`)) {
+      lastMessageId = Math.max(lastMessageId, msg.id);
+      return;
+    }
+
     const div = document.createElement('div');
     const agentClass = msg.is_from_user ? 'user-msg' : getAgentClass(msg.agent_name);
     div.className = `message ${agentClass}`;
@@ -194,6 +204,7 @@ function renderMessages(messages, append = false) {
     const queuedHtml = msg.is_queued
       ? '<span class="end-turn-marker" style="background:rgba(227,179,65,0.15);color:#e3b341;">QUEUED</span>'
       : '';
+    const attachmentsHtml = renderAttachments(msg.attachments || []);
     
     // Render markdown content
     let renderedContent;
@@ -220,6 +231,7 @@ function renderMessages(messages, append = false) {
         </div>
       </div>
       <div class="message-content">${renderedContent}</div>
+      ${attachmentsHtml}
     `;
     
     container.appendChild(div);
@@ -228,6 +240,36 @@ function renderMessages(messages, append = false) {
   
   // Auto-scroll to bottom
   container.scrollTop = container.scrollHeight;
+}
+
+function renderAttachments(attachments) {
+  if (!attachments.length) return '';
+  const items = attachments.map(file => {
+    const isImage = ['image/png', 'image/jpeg', 'image/webp', 'image/gif'].includes(file.mime_type);
+    const name = escapeHtml(file.original_filename);
+    const size = formatFileSize(Number(file.file_size || 0));
+    if (isImage) {
+      return `
+        <a class="attachment attachment-image" href="${file.url}" target="_blank" rel="noopener">
+          <img src="${file.url}" alt="${name}" loading="lazy" />
+          <span>${name} · ${size}</span>
+        </a>
+      `;
+    }
+    return `
+      <a class="attachment" href="${file.url}" target="_blank" rel="noopener">
+        <span>📎</span>
+        <span>${name} · ${size}</span>
+      </a>
+    `;
+  }).join('');
+  return `<div class="message-attachments">${items}</div>`;
+}
+
+function formatFileSize(bytes) {
+  if (bytes < 1024) return `${bytes} B`;
+  if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`;
+  return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
 }
 
 // ─── Simple Markdown Fallback ────────────────────────────────────────
@@ -252,27 +294,78 @@ function getAgentClass(name) {
   return 'user-msg';
 }
 
-// ─── Polling ─────────────────────────────────────────────────────────
-function startPolling() {
-  stopPolling();
-  pollTimer = setInterval(async () => {
-    if (!currentSessionId) return;
-    
-    // Refresh session status
+// ─── Realtime + Polling ──────────────────────────────────────────────
+let refreshInFlight = false;
+let refreshQueued = false;
+
+async function refreshCurrentSession() {
+  if (!currentSessionId) return;
+
+  // Prevent concurrent refreshes (WS event + poll timer) from fetching
+  // the same messages with a stale lastMessageId and rendering duplicates
+  if (refreshInFlight) {
+    refreshQueued = true;
+    return;
+  }
+  refreshInFlight = true;
+
+  try {
     const session = await api(`/sessions/${currentSessionId}`);
     if (!session || session.error) return;
     currentSession = session;
     updateStatusBadge(session);
     updateControls(session);
-    
-    // Get new messages
+
     const messages = await api(`/sessions/${currentSessionId}/messages?after=${lastMessageId}`);
     if (messages.length > 0) {
       renderMessages(messages, true);
     }
-    
-    // Refresh session list
+
     loadSessions();
+  } finally {
+    refreshInFlight = false;
+    if (refreshQueued) {
+      refreshQueued = false;
+      refreshCurrentSession();
+    }
+  }
+}
+
+function startRealtime() {
+  if (realtimeSocket) return;
+
+  const protocol = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
+  realtimeSocket = new WebSocket(`${protocol}//${window.location.host}/ws`);
+
+  realtimeSocket.onmessage = (event) => {
+    try {
+      const payload = JSON.parse(event.data);
+      if (payload.type === 'connected') return;
+      if (!currentSessionId || payload.session_id === currentSessionId) {
+        refreshCurrentSession();
+      } else {
+        loadSessions();
+      }
+    } catch (err) {
+      console.warn('Invalid realtime payload:', err);
+    }
+  };
+
+  realtimeSocket.onclose = () => {
+    realtimeSocket = null;
+    if (realtimeReconnectTimer) clearTimeout(realtimeReconnectTimer);
+    realtimeReconnectTimer = setTimeout(startRealtime, 3000);
+  };
+
+  realtimeSocket.onerror = () => {
+    realtimeSocket?.close();
+  };
+}
+
+function startPolling() {
+  stopPolling();
+  pollTimer = setInterval(async () => {
+    refreshCurrentSession();
   }, 3000);
 }
 
@@ -385,6 +478,12 @@ async function deleteSession() {
   loadSessions();
 }
 
+// ─── Actions: Export Markdown ────────────────────────────────────────
+function exportMarkdown() {
+  if (!currentSessionId) return;
+  window.open(`/api/sessions/${currentSessionId}/export.md`, '_blank');
+}
+
 // ─── Actions: Delete Message ─────────────────────────────────────────
 async function deleteMessage(msgId) {
   if (!currentSessionId) return;
@@ -400,6 +499,69 @@ async function deleteMessage(msgId) {
   }
 }
 
+// ─── Actions: Attach Files ───────────────────────────────────────────
+async function uploadChatFiles(files) {
+  if (!currentSessionId || !files.length) return;
+  const sender = $('#chat-sender').value.trim() || 'User';
+
+  for (const file of files) {
+    const formData = new FormData();
+    formData.append('file', file);
+    formData.append('uploaded_by', sender);
+
+    const res = await fetch(`/api/sessions/${currentSessionId}/attachments`, {
+      method: 'POST',
+      body: formData,
+    });
+    const attachment = await res.json();
+    if (!res.ok || attachment.error) {
+      alert(attachment.error || 'Upload failed');
+      continue;
+    }
+    pendingAttachments.push(attachment);
+  }
+
+  renderPendingAttachments();
+}
+
+async function handleChatPaste(event) {
+  const items = [...(event.clipboardData?.items || [])];
+  const files = items
+    .filter(item => item.kind === 'file')
+    .map(item => item.getAsFile())
+    .filter(Boolean);
+
+  if (files.length === 0) return;
+
+  event.preventDefault();
+  await uploadChatFiles(files);
+}
+
+function renderPendingAttachments() {
+  const container = $('#pending-attachments');
+  if (!pendingAttachments.length) {
+    container.classList.add('hidden');
+    container.innerHTML = '';
+    return;
+  }
+
+  container.classList.remove('hidden');
+  container.innerHTML = pendingAttachments.map(file => `
+    <div class="pending-attachment" data-attachment-id="${file.id}">
+      <span>📎 ${escapeHtml(file.original_filename)} · ${formatFileSize(Number(file.file_size || 0))}</span>
+      <button class="btn-remove-attachment" type="button" data-attachment-id="${file.id}">×</button>
+    </div>
+  `).join('');
+
+  container.querySelectorAll('.btn-remove-attachment').forEach(btn => {
+    btn.addEventListener('click', () => {
+      const id = Number(btn.dataset.attachmentId);
+      pendingAttachments = pendingAttachments.filter(file => Number(file.id) !== id);
+      renderPendingAttachments();
+    });
+  });
+}
+
 // ─── Actions: Send User Message ──────────────────────────────────────
 async function sendUserMessage() {
   if (!currentSessionId) return;
@@ -407,16 +569,22 @@ async function sendUserMessage() {
   const input = $('#chat-input');
   const senderInput = $('#chat-sender');
   const content = input.value.trim();
-  if (!content) return;
+  if (!content && pendingAttachments.length === 0) return;
   
   const result = await api(`/sessions/${currentSessionId}/messages`, {
     method: 'POST',
-    body: { agent_name: senderInput.value.trim() || 'User', content },
+    body: {
+      agent_name: senderInput.value.trim() || 'User',
+      content: content || '(attachment)',
+      attachment_ids: pendingAttachments.map(file => Number(file.id)),
+    },
   });
   
   if (result.id) {
     input.value = '';
     input.style.height = '38px';
+    pendingAttachments = [];
+    renderPendingAttachments();
     renderMessages([result], true);
   }
 }
@@ -512,6 +680,7 @@ async function switchTurn(targetTurn) {
 // ─── Event Listeners ─────────────────────────────────────────────────
 document.addEventListener('DOMContentLoaded', () => {
   loadSessions();
+  startRealtime();
   
   // New session modal
   $('#btn-new-session').addEventListener('click', () => {
@@ -556,6 +725,7 @@ document.addEventListener('DOMContentLoaded', () => {
   // Session controls
   $('#btn-stop').addEventListener('click', stopSession);
   $('#btn-resume').addEventListener('click', resumeSession);
+  $('#btn-export-md').addEventListener('click', exportMarkdown);
   $('#btn-end-session').addEventListener('click', endSession);
   $('#btn-delete-session').addEventListener('click', deleteSession);
   $('#badge-status').addEventListener('click', toggleStatus);
@@ -593,6 +763,11 @@ document.addEventListener('DOMContentLoaded', () => {
   
   // Chat input
   $('#btn-send').addEventListener('click', sendUserMessage);
+  $('#btn-attach-file').addEventListener('click', () => $('#chat-file-input').click());
+  $('#chat-file-input').addEventListener('change', async (e) => {
+    await uploadChatFiles([...e.target.files]);
+    e.target.value = '';
+  });
   
   $('#chat-input').addEventListener('keydown', (e) => {
     if (e.key === 'Enter' && !e.shiftKey) {
@@ -600,6 +775,7 @@ document.addEventListener('DOMContentLoaded', () => {
       sendUserMessage();
     }
   });
+  $('#chat-input').addEventListener('paste', handleChatPaste);
   
   // Auto-resize textarea
   $('#chat-input').addEventListener('input', function() {

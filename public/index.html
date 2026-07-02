@@ -85,6 +85,7 @@
                         <div class="session-actions">
                             <button id="btn-stop" class="btn btn-stop" title="Pause session - stop all agents">⏸ Stop</button>
                             <button id="btn-resume" class="btn btn-resume hidden" title="Resume session">▶ Resume</button>
+                            <button id="btn-export-md" class="btn btn-sm" title="Export Markdown">⬇ MD</button>
                             <button id="btn-end-session" class="btn btn-end" title="End session">🏁 End</button>
                             <button id="btn-delete-session" class="btn btn-sm btn-danger" title="Delete session">🗑️</button>
                         </div>
@@ -123,8 +124,11 @@
                     <div class="chat-input-wrapper">
                         <input type="text" id="chat-sender" class="chat-sender" placeholder="User" value="User" />
                         <textarea id="chat-input" class="chat-input" placeholder="Type a message..." rows="1"></textarea>
+                        <input type="file" id="chat-file-input" class="hidden" multiple />
+                        <button id="btn-attach-file" class="btn btn-sm" title="Attach files">📎</button>
                         <button id="btn-send" class="btn btn-primary btn-send" title="Send message">Send</button>
                     </div>
+                    <div id="pending-attachments" class="pending-attachments hidden"></div>
                     <div class="chat-bar-meta">
                         <code id="session-id-display"></code>
                         <button id="btn-copy-id" class="btn btn-sm" title="Copy session ID">📋 Copy ID</button>

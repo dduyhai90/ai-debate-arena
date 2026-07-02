@@ -1,7 +1,10 @@
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js";
 import { z } from "zod";
-import { query, pool } from "./db.js";
+import { query, pool, insertSessionEvent } from "./db.js";
+import { buildMarkdownTranscript } from "./transcript.js";
+import { buildSessionAnalytics } from "./analytics.js";
+import { attachmentUrl, loadAttachmentsForMessages, type MessageAttachment } from "./attachments.js";
 
 const server = new McpServer({
   name: "ai-debate-arena",
@@ -28,19 +31,42 @@ server.tool(
       .describe("Name of agent B (second speaker)"),
   },
   async ({ topic, description, agent_a, agent_b }) => {
-    const result = await query<{
+    const client = await pool.connect();
+    let session: {
       id: string;
       topic: string;
       agent_a: string;
       agent_b: string;
       current_turn: string;
-    }>(
-      `INSERT INTO sessions (topic, description, agent_a, agent_b, current_turn)
-       VALUES ($1, $2, $3, $4, $3)
-       RETURNING id, topic, agent_a, agent_b, current_turn`,
-      [topic, description || null, agent_a, agent_b]
-    );
-    const session = result.rows[0];
+    };
+    try {
+      await client.query("BEGIN");
+      const result = await client.query<{
+        id: string;
+        topic: string;
+        agent_a: string;
+        agent_b: string;
+        current_turn: string;
+      }>(
+        `INSERT INTO sessions (topic, description, agent_a, agent_b, current_turn)
+         VALUES ($1, $2, $3, $4, $3)
+         RETURNING id, topic, agent_a, agent_b, current_turn`,
+        [topic, description || null, agent_a, agent_b]
+      );
+      session = result.rows[0];
+      await insertSessionEvent(client, session.id, "session.created", agent_a, {
+        topic: session.topic,
+        agent_a: session.agent_a,
+        agent_b: session.agent_b,
+        current_turn: session.current_turn,
+      });
+      await client.query("COMMIT");
+    } catch (error) {
+      await client.query("ROLLBACK");
+      throw error;
+    } finally {
+      client.release();
+    }
     return {
       content: [
         {
@@ -124,143 +150,280 @@ server.tool(
       .boolean()
       .default(true)
       .describe("Set true to end your turn and pass to the other agent"),
+    client_message_id: z
+      .string()
+      .optional()
+      .describe("Optional idempotency key for retry-safe message sends"),
+    attachment_ids: z
+      .array(z.number())
+      .optional()
+      .describe("Optional uploaded attachment IDs to attach to this message"),
   },
-  async ({ session_id, agent_name, content, end_turn }) => {
-    // Verify session exists and it's this agent's turn
-    const sessionResult = await query<{
-      id: string;
-      agent_a: string;
-      agent_b: string;
-      current_turn: string;
-      status: string;
-    }>(`SELECT * FROM sessions WHERE id = $1`, [session_id]);
-
-    if (sessionResult.rows.length === 0) {
-      return {
-        content: [
-          { type: "text" as const, text: `❌ Session not found: ${session_id}` },
-        ],
-      };
-    }
-
-    const session = sessionResult.rows[0];
-    if (session.status === "completed") {
+  async ({ session_id, agent_name, content, end_turn, client_message_id, attachment_ids }) => {
+    const trimmedContent = content.trim();
+    const attachmentIds = attachment_ids || [];
+    if (!trimmedContent) {
       return {
         content: [
           {
             type: "text" as const,
-            text: `❌ Session is already completed.`,
+            text: `❌ Invalid content: message content cannot be empty.`,
+          },
+        ],
+      };
+    }
+    if (attachmentIds.length > 5) {
+      return {
+        content: [
+          {
+            type: "text" as const,
+            text: `❌ Invalid attachments: maximum 5 attachments per message.`,
           },
         ],
       };
     }
 
-    if (session.status === "paused") {
-      // Check if there are user messages to show the agent
-      const userMsgs = await query<{ agent_name: string; content: string }>(
-        `SELECT agent_name, content FROM messages
-         WHERE session_id = $1 AND is_from_user = true
-         ORDER BY created_at DESC LIMIT 3`,
-        [session_id]
-      );
-      let pauseText = `⏸️ Session is paused. Current turn: ${session.current_turn}.`;
-      if (session.current_turn === "User") {
-        pauseText += `\n\n👤 The human user has taken control of the session. Please wait for them to resume.`;
+    const client = await pool.connect();
+    try {
+      await client.query("BEGIN");
+
+      const sessionResult = await client.query<{
+        id: string;
+        agent_a: string;
+        agent_b: string;
+        current_turn: string;
+        status: string;
+        turn_timeout_seconds: number;
+        turn_started_at: Date | null;
+      }>(`SELECT * FROM sessions WHERE id = $1 FOR UPDATE`, [session_id]);
+
+      if (sessionResult.rows.length === 0) {
+        await client.query("ROLLBACK");
+        return {
+          content: [
+            { type: "text" as const, text: `❌ Session not found: ${session_id}` },
+          ],
+        };
       }
-      if (userMsgs.rows.length > 0) {
-        pauseText += `\n\n📨 Recent user messages:`;
-        for (const m of userMsgs.rows) {
-          pauseText += `\n\n[${m.agent_name}]: ${m.content}`;
+
+      const session = sessionResult.rows[0];
+      if (agent_name !== session.agent_a && agent_name !== session.agent_b) {
+        await client.query("ROLLBACK");
+        return {
+          content: [
+            {
+              type: "text" as const,
+              text: `❌ Invalid participant: ${agent_name} is not part of this session.`,
+            },
+          ],
+        };
+      }
+
+      if (client_message_id) {
+        const existingResult = await client.query<{ id: number }>(
+          `SELECT id FROM messages
+           WHERE session_id = $1 AND agent_name = $2 AND client_message_id = $3`,
+          [session_id, agent_name, client_message_id]
+        );
+        if (existingResult.rows.length > 0) {
+          await client.query("ROLLBACK");
+          return {
+            content: [
+              {
+                type: "text" as const,
+                text: `✅ Message already sent with client_message_id=${client_message_id}. Message ID: ${existingResult.rows[0].id}. Current turn: ${session.current_turn}.`,
+              },
+            ],
+          };
         }
       }
-      return {
-        content: [
-          {
-            type: "text" as const,
-            text: pauseText,
-          },
-        ],
-      };
-    }
 
-    // Check if it's this agent's turn
-    if (
-      session.current_turn &&
-      session.current_turn !== agent_name
-    ) {
-      const isUserTurn = session.current_turn === "User";
-      const turnMsg = isUserTurn
-        ? `👤 It's the human user's turn. Please wait for them to send a message and resume the session.`
-        : `⏳ Not your turn. Current turn: ${session.current_turn}. Wait for them to finish.`;
-      return {
-        content: [
-          {
-            type: "text" as const,
-            text: turnMsg,
-          },
-        ],
-      };
-    }
+      if (session.status === "completed") {
+        await client.query("ROLLBACK");
+        return {
+          content: [
+            {
+              type: "text" as const,
+              text: `❌ Session is already completed.`,
+            },
+          ],
+        };
+      }
 
-    // Insert message
-    await query(
-      `INSERT INTO messages (session_id, agent_name, content, is_end_turn)
-       VALUES ($1, $2, $3, $4)`,
-      [session_id, agent_name, content, end_turn]
-    );
-
-    // If end_turn, switch to the other agent
-    if (end_turn) {
-      const other_agent =
-        agent_name === session.agent_a ? session.agent_b : session.agent_a;
-
-      // Check for queued user messages
-      const queuedResult = await query<{ id: number; agent_name: string; content: string }>(
-        `SELECT id, agent_name, content FROM messages
-         WHERE session_id = $1 AND is_queued = true
-         ORDER BY created_at ASC`,
-        [session_id]
-      );
-
-      if (queuedResult.rows.length > 0) {
-        // Dequeue all queued messages (make them visible)
-        await query(
-          `UPDATE messages SET is_queued = false WHERE session_id = $1 AND is_queued = true`,
+      if (session.status === "paused") {
+        const userMsgs = await client.query<{ agent_name: string; content: string }>(
+          `SELECT agent_name, content FROM messages
+           WHERE session_id = $1 AND is_from_user = true
+           ORDER BY created_at DESC LIMIT 3`,
           [session_id]
         );
-        // Do NOT auto-pause: only user can pause. Just switch turn normally.
+        let pauseText = `⏸️ Session is paused. Current turn: ${session.current_turn}.`;
+        if (session.current_turn === "User") {
+          pauseText += `\n\n👤 The human user has taken control of the session. Please wait for them to resume.`;
+        }
+        if (userMsgs.rows.length > 0) {
+          pauseText += `\n\n📨 Recent user messages:`;
+          for (const m of userMsgs.rows) {
+            pauseText += `\n\n[${m.agent_name}]: ${m.content}`;
+          }
+        }
+        await client.query("ROLLBACK");
+        return {
+          content: [
+            {
+              type: "text" as const,
+              text: pauseText,
+            },
+          ],
+        };
       }
 
-      await query(
-        `UPDATE sessions SET current_turn = $1, updated_at = NOW() WHERE id = $2`,
-        [other_agent, session_id]
+      if (session.status !== "active") {
+        await client.query("ROLLBACK");
+        return {
+          content: [
+            {
+              type: "text" as const,
+              text: `❌ Session is not active. Current status: ${session.status}.`,
+            },
+          ],
+        };
+      }
+
+      if (session.current_turn && session.current_turn !== agent_name) {
+        const isUserTurn = session.current_turn === "User";
+        const turnMsg = isUserTurn
+          ? `👤 It's the human user's turn. Please wait for them to send a message and resume the session.`
+          : `⏳ Not your turn. Current turn: ${session.current_turn}. Wait for them to finish.`;
+        await client.query("ROLLBACK");
+        return {
+          content: [
+            {
+              type: "text" as const,
+              text: turnMsg,
+            },
+          ],
+        };
+      }
+
+      const messageResult = await client.query<{ id: number }>(
+        `INSERT INTO messages (session_id, agent_name, client_message_id, content, is_end_turn)
+         VALUES ($1, $2, $3, $4, $5)
+         RETURNING id`,
+        [session_id, agent_name, client_message_id || null, trimmedContent, end_turn]
       );
+      const messageId = messageResult.rows[0].id;
+      let attachments: MessageAttachment[] = [];
+      if (attachmentIds.length > 0) {
+        const attachmentResult = await client.query(
+          `SELECT id FROM message_attachments
+           WHERE id = ANY($1::bigint[])
+             AND session_id = $2
+             AND status = 'pending'
+             AND message_id IS NULL
+           FOR UPDATE`,
+          [attachmentIds, session_id]
+        );
+        if (attachmentResult.rows.length !== attachmentIds.length) {
+          await client.query("ROLLBACK");
+          return {
+            content: [
+              {
+                type: "text" as const,
+                text: `❌ Invalid attachments: one or more attachment_ids expired, are missing, or were already used.`,
+              },
+            ],
+          };
+        }
 
-      let responseText = `✅ Message sent & turn ended. Now it's ${other_agent}'s turn.`;
-      if (queuedResult.rows.length > 0) {
-        const queuedNames = queuedResult.rows.map(m => m.agent_name).join(", ");
-        responseText += `\n\n📨 Note: ${queuedResult.rows.length} queued message(s) from ${queuedNames} have been delivered. Please read them.`;
+        const updateResult = await client.query(
+          `UPDATE message_attachments
+           SET message_id = $1, status = 'attached', attached_at = NOW()
+           WHERE id = ANY($2::bigint[])
+           RETURNING *`,
+          [messageId, attachmentIds]
+        );
+        attachments = updateResult.rows as MessageAttachment[];
+        await insertSessionEvent(client, session_id, "attachment.attached", agent_name, {
+          message_id: messageId,
+          attachment_ids: attachmentIds,
+        });
       }
+      await insertSessionEvent(client, session_id, "message.created", agent_name, {
+        message_id: messageId,
+        is_end_turn: end_turn,
+        is_from_user: false,
+        attachment_count: attachmentIds.length,
+      });
+
+      if (end_turn) {
+        const other_agent =
+          agent_name === session.agent_a ? session.agent_b : session.agent_a;
+
+        const queuedResult = await client.query<{ id: number; agent_name: string; content: string }>(
+          `SELECT id, agent_name, content FROM messages
+           WHERE session_id = $1 AND is_queued = true
+           ORDER BY created_at ASC`,
+          [session_id]
+        );
+
+        if (queuedResult.rows.length > 0) {
+          await client.query(
+            `UPDATE messages SET is_queued = false WHERE session_id = $1 AND is_queued = true`,
+            [session_id]
+          );
+        }
+
+        await client.query(
+          `UPDATE sessions SET current_turn = $1, turn_started_at = NOW(), updated_at = NOW() WHERE id = $2`,
+          [other_agent, session_id]
+        );
+        await insertSessionEvent(client, session_id, "turn.changed", agent_name, {
+          from: agent_name,
+          to: other_agent,
+          reason: "message.end_turn",
+          message_id: messageId,
+          delivered_queued_messages: queuedResult.rows.length,
+        });
+
+        await client.query("COMMIT");
+
+        let responseText = `✅ Message sent & turn ended. Now it's ${other_agent}'s turn.`;
+        if (attachments.length > 0) {
+          responseText += `\n\n📎 Attached ${attachments.length} file(s).`;
+        }
+        if (queuedResult.rows.length > 0) {
+          const queuedNames = queuedResult.rows.map(m => m.agent_name).join(", ");
+          responseText += `\n\n📨 Note: ${queuedResult.rows.length} queued message(s) from ${queuedNames} have been delivered. Please read them.`;
+        }
+        return {
+          content: [
+            {
+              type: "text" as const,
+              text: responseText,
+            },
+          ],
+        };
+      }
+
+      await client.query("COMMIT");
+
       return {
         content: [
           {
             type: "text" as const,
-            text: responseText,
+            text: attachments.length > 0
+              ? `✅ Message sent with ${attachments.length} attachment(s). You still have the turn (end_turn=false).`
+              : `✅ Message sent. You still have the turn (end_turn=false).`,
           },
         ],
       };
-
-
+    } catch (error) {
+      await client.query("ROLLBACK");
+      throw error;
+    } finally {
+      client.release();
     }
-
-    return {
-      content: [
-        {
-          type: "text" as const,
-          text: `✅ Message sent. You still have the turn (end_turn=false).`,
-        },
-      ],
-    };
   }
 );
 
@@ -314,6 +477,10 @@ server.tool(
       is_from_user: boolean;
       created_at: Date;
     }>(sql, params);
+    const attachmentsByMessage = await loadAttachmentsForMessages(
+      pool,
+      msgResult.rows.map((msg) => msg.id)
+    );
 
     let text = `📌 Topic: ${session.topic}\n`;
     if (session.description) {
@@ -338,11 +505,27 @@ server.tool(
           text += `\n### 👤 [#${msg.id}] ${msg.agent_name} [USER/MODERATOR - HIGH PRIORITY]${turnMarker}\n`;
           text += `⚠️ This is a message from the human user/moderator. Pay close attention to their instructions.\n\n`;
           text += `${msg.content}\n\n`;
+          const attachments = attachmentsByMessage.get(msg.id) || [];
+          if (attachments.length > 0) {
+            text += `Attachments:\n`;
+            for (const attachment of attachments) {
+              text += `- [${attachment.original_filename}](${attachmentUrl(attachment)}) (${attachment.mime_type}, ${attachment.file_size} bytes)\n`;
+            }
+            text += `\n`;
+          }
           text += `───────────────────────────────\n\n`;
         } else {
           // Agent/System message
           text += `### [#${msg.id}] ${msg.agent_name}${turnMarker}\n`;
           text += `${msg.content}\n\n`;
+          const attachments = attachmentsByMessage.get(msg.id) || [];
+          if (attachments.length > 0) {
+            text += `Attachments:\n`;
+            for (const attachment of attachments) {
+              text += `- [${attachment.original_filename}](${attachmentUrl(attachment)}) (${attachment.mime_type}, ${attachment.file_size} bytes)\n`;
+            }
+            text += `\n`;
+          }
           text += `---\n\n`;
         }
       }
@@ -350,6 +533,70 @@ server.tool(
 
     return {
       content: [{ type: "text" as const, text }],
+    };
+  }
+);
+
+// ─── Tool: export_markdown ──────────────────────────────────────────
+server.tool(
+  "export_markdown",
+  "Export a debate session transcript as Markdown",
+  {
+    session_id: z.string().uuid().describe("The session ID"),
+  },
+  async ({ session_id }) => {
+    const markdown = await buildMarkdownTranscript(pool, session_id);
+    if (!markdown) {
+      return {
+        content: [
+          { type: "text" as const, text: `❌ Session not found: ${session_id}` },
+        ],
+      };
+    }
+
+    return {
+      content: [
+        {
+          type: "text" as const,
+          text: markdown,
+        },
+      ],
+    };
+  }
+);
+
+// ─── Tool: get_analytics ────────────────────────────────────────────
+server.tool(
+  "get_analytics",
+  "Get basic analytics for a debate session",
+  {
+    session_id: z.string().uuid().describe("The session ID"),
+  },
+  async ({ session_id }) => {
+    const analytics = await buildSessionAnalytics(pool, session_id);
+    if (!analytics) {
+      return {
+        content: [
+          { type: "text" as const, text: `❌ Session not found: ${session_id}` },
+        ],
+      };
+    }
+
+    const lines = analytics.agent_stats.map((stat) => {
+      const avgResponse =
+        stat.avg_response_seconds === null
+          ? "n/a"
+          : `${stat.avg_response_seconds.toFixed(1)}s`;
+      return `• ${stat.agent_name}: ${stat.message_count} messages, ${stat.end_turn_count} end turns, ${stat.word_count} words, ${stat.char_count} chars, avg response ${avgResponse}`;
+    });
+
+    return {
+      content: [
+        {
+          type: "text" as const,
+          text: `📊 Analytics for ${session_id}\n\nTotal messages: ${analytics.message_count}\n\n${lines.join("\n")}`,
+        },
+      ],
     };
   }
 );
@@ -414,14 +661,16 @@ server.tool(
 
     while (Date.now() - start < maxWait) {
       const result = await query<{
+        id: string;
+        agent_a: string;
+        agent_b: string;
         current_turn: string;
         status: string;
         end_requested_by: string | null;
-      }>(`SELECT current_turn, status, end_requested_by FROM sessions WHERE id = $1`, [
-        session_id,
-      ]);
+      }>(`SELECT * FROM sessions WHERE id = $1`, [session_id]);
+      const session = result.rows.length > 0 ? result.rows[0] : null;
 
-      if (result.rows.length === 0) {
+      if (!session) {
         return {
           content: [
             {
@@ -432,7 +681,6 @@ server.tool(
         };
       }
 
-      const session = result.rows[0];
       if (session.status === "completed") {
         return {
           content: [
@@ -509,7 +757,7 @@ server.tool(
       content: [
         {
           type: "text" as const,
-          text: `⏰ Timeout after 30 seconds. The other agent hasn't finished yet. Try again later.`,
+          text: `⏰ Waited 5 minutes and it's still not your turn. The turn has NOT been changed — call wait_for_reply again to keep waiting.`,
         },
       ],
     };
@@ -529,33 +777,57 @@ server.tool(
       .describe("Optional summary/conclusion of the debate"),
   },
   async ({ session_id, agent_name, summary }) => {
-    const sessionResult = await query<{ id: string; topic: string; current_turn: string }>(
-      `SELECT id, topic, current_turn FROM sessions WHERE id = $1`,
-      [session_id]
-    );
-
-    if (sessionResult.rows.length === 0) {
-      return {
-        content: [
-          { type: "text" as const, text: `❌ Session not found: ${session_id}` },
-        ],
-      };
-    }
-
-    // Set end_requested_by and pause session for user approval
-    await query(
-      `UPDATE sessions SET end_requested_by = $1, paused_turn = current_turn, 
-       current_turn = 'User', status = 'paused', updated_at = NOW() WHERE id = $2`,
-      [agent_name, session_id]
-    );
-
-    // If summary provided, add it as a message
-    if (summary) {
-      await query(
-        `INSERT INTO messages (session_id, agent_name, content, is_end_turn)
-         VALUES ($1, 'SYSTEM', $2, true)`,
-        [session_id, `## 📋 End Session Request by ${agent_name}\n\n${summary}`]
+    const client = await pool.connect();
+    try {
+      await client.query("BEGIN");
+      const sessionResult = await client.query<{ id: string; topic: string; current_turn: string }>(
+        `SELECT id, topic, current_turn FROM sessions WHERE id = $1 FOR UPDATE`,
+        [session_id]
       );
+
+      if (sessionResult.rows.length === 0) {
+        await client.query("ROLLBACK");
+        return {
+          content: [
+            { type: "text" as const, text: `❌ Session not found: ${session_id}` },
+          ],
+        };
+      }
+
+      const session = sessionResult.rows[0];
+      await client.query(
+        `UPDATE sessions SET end_requested_by = $1, paused_turn = current_turn, 
+         current_turn = 'User', status = 'paused', updated_at = NOW() WHERE id = $2`,
+        [agent_name, session_id]
+      );
+
+      let messageId: number | null = null;
+      if (summary) {
+        const messageResult = await client.query<{ id: number }>(
+          `INSERT INTO messages (session_id, agent_name, content, is_end_turn)
+           VALUES ($1, 'SYSTEM', $2, true)
+           RETURNING id`,
+          [session_id, `## 📋 End Session Request by ${agent_name}\n\n${summary}`]
+        );
+        messageId = messageResult.rows[0].id;
+        await insertSessionEvent(client, session_id, "message.created", "SYSTEM", {
+          message_id: messageId,
+          is_end_turn: true,
+          is_from_user: false,
+        });
+      }
+
+      await insertSessionEvent(client, session_id, "session.end_requested", agent_name, {
+        previous_turn: session.current_turn,
+        current_turn: "User",
+        summary_message_id: messageId,
+      });
+      await client.query("COMMIT");
+    } catch (error) {
+      await client.query("ROLLBACK");
+      throw error;
+    } finally {
+      client.release();
     }
 
     return {
